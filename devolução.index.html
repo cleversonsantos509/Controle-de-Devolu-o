@@ -1,0 +1,825 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import {
+  getFirestore, collection, addDoc, query, onSnapshot, orderBy, where, serverTimestamp,
+  doc, updateDoc, deleteDoc
+} from 'firebase/firestore';
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, BarChart, Bar } from 'recharts';
+// Removed direct imports for xlsx, jspdf, jspdf-autotable.
+// These are assumed to be loaded globally via CDN in the HTML environment for the React app to access.
+// For example, by adding script tags like:
+// <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+// <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+// <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
+
+import {
+  ArchiveRestore,
+  Calendar,
+  Package,
+  FileText,
+  DollarSign,
+  PlusCircle,
+  Search,
+  Download,
+  Trash2,
+  Edit,
+  Upload,
+  XCircle,
+} from 'lucide-react'; // Using lucide-react for icons
+
+// Initialize Firebase (global variables provided by the Canvas environment)
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+
+const app = initializeApp(firebaseConfig);
+const db = getFirestore(app);
+const auth = getAuth(app);
+
+const App = () => {
+  const [user, setUser] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [returns, setReturns] = useState([]);
+  const [form, setForm] = useState({
+    fornecedor: '',
+    dataCompra: '',
+    dataDevolucao: '',
+    nfCompra: '',
+    nfDevolucao: '',
+    valor: '',
+    documento: null, // File object
+    documentoUrl: '', // URL after upload
+    // Removed 'id' from form state as it will be derived/generated upon submission for sequentialId
+  });
+  const [editingId, setEditingId] = useState(null); // This is still the Firestore document ID
+  const [filter, setFilter] = useState({
+    fornecedor: '',
+    dataInicio: '',
+    dataFim: '',
+    valorMin: '',
+    valorMax: '',
+    nfCompra: '',
+    nfDevolucao: '',
+    sequentialId: '' // Added filter for sequential ID
+  });
+  const [validationError, setValidationError] = useState('');
+  const [showModal, setShowModal] = useState(false);
+  const [modalMessage, setModalMessage] = useState('');
+  const [modalType, setModalType] = useState('info'); // 'info', 'error', 'success'
+
+  const fileInputRef = useRef(null);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+      if (currentUser) {
+        setUser(currentUser);
+      } else {
+        // If no user, sign in anonymously if __initial_auth_token is not defined
+        if (typeof __initial_auth_token !== 'undefined') {
+          try {
+            await signInWithCustomToken(auth, __initial_auth_token);
+          } catch (error) {
+            console.error("Error signing in with custom token:", error);
+            await signInAnonymously(auth);
+          }
+        } else {
+          await signInAnonymously(auth);
+        }
+      }
+      setAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (authReady && user) {
+      const userId = user.uid;
+      const returnsCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/returns`);
+      const q = query(returnsCollectionRef, orderBy('createdAt', 'desc'));
+
+      const unsubscribe = onSnapshot(q, (snapshot) => {
+        const returnsData = snapshot.docs.map(doc => ({
+          ...doc.data(),
+          id: doc.id, // Firestore document ID
+          // Convert Firestore Timestamps to JS Date objects for consistency
+          createdAt: doc.data().createdAt?.toDate ? doc.data().createdAt.toDate() : new Date(),
+        }));
+        setReturns(returnsData);
+      }, (error) => {
+        console.error("ERRO AO CARREGAR DEVOLUÇÕES:", error);
+        showDialog("ERRO AO CARREGAR DEVOLUÇÕES.", "error");
+      });
+      return () => unsubscribe();
+    }
+  }, [authReady, user]);
+
+  const showDialog = (message, type = 'info') => {
+    setModalMessage(message);
+    setModalType(type);
+    setShowModal(true);
+  };
+
+  const closeModal = () => {
+    setShowModal(false);
+    setModalMessage('');
+    setModalType('info');
+  };
+
+  const handleFormChange = (e) => {
+    const { name, value } = e.target;
+    if (name === 'valor') {
+      const numericValue = value.replace(/\D/g, ''); // Remove all non-digits
+      const cents = numericValue.slice(-2);
+      const reais = numericValue.slice(0, -2);
+      const formattedValue = `R$ ${reais.replace(/\B(?=(\d{3})+(?!\d))/g, '.')},${cents.padEnd(2, '0')}`;
+      setForm({ ...form, [name]: formattedValue });
+    } else {
+      setForm({ ...form, [name]: value });
+    }
+  };
+
+  const handleFileChange = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      // For simplicity, we'll store the file name and a mock URL.
+      // In a real app, you'd upload this to Firebase Storage and get a real URL.
+      setForm({ ...form, documento: file, documentoUrl: `mock-url/${file.name}` });
+    }
+  };
+
+  const validateForm = () => {
+    const { fornecedor, dataCompra, dataDevolucao, nfCompra, nfDevolucao, valor } = form;
+
+    if (!fornecedor || !dataCompra || !dataDevolucao || !nfCompra || !nfDevolucao || !valor) {
+      setValidationError('TODOS OS CAMPOS OBRIGATÓRIOS DEVEM SER PREENCHIDOS.');
+      return false;
+    }
+
+    const compraDate = new Date(dataCompra);
+    const devolucaoDate = new Date(dataDevolucao);
+
+    if (devolucaoDate < compraDate) {
+      setValidationError('A DATA DA DEVOLUÇÃO NÃO PODE SER ANTERIOR À DATA DA COMPRA.');
+      return false;
+    }
+
+    setValidationError('');
+    return true;
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!validateForm()) {
+      showDialog(validationError, "error");
+      return;
+    }
+
+    const userId = user.uid;
+    const returnsCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/returns`);
+
+    let newReturnData = {
+      fornecedor: form.fornecedor,
+      dataCompra: form.dataCompra,
+      dataDevolucao: form.dataDevolucao,
+      nfCompra: parseInt(form.nfCompra, 10),
+      nfDevolucao: parseInt(form.nfDevolucao, 10),
+      valor: parseFloat(form.valor.replace('R$', '').replace('.', '').replace(',', '.').trim()),
+      documentoUrl: form.documentoUrl || '',
+      userId: userId,
+      createdAt: serverTimestamp(),
+    };
+
+    try {
+      if (editingId) {
+        // When editing, we don't change the sequentialId
+        await updateDoc(doc(returnsCollectionRef, editingId), newReturnData);
+        showDialog("DEVOLUÇÃO ATUALIZADA COM SUCESSO!", "success");
+      } else {
+        // Calculate the next sequential ID for a new return
+        const maxSequentialId = returns.reduce((max, item) => Math.max(max, item.sequentialId || 0), 0);
+        newReturnData.sequentialId = maxSequentialId + 1; // Assign next sequential ID
+        await addDoc(returnsCollectionRef, newReturnData); // Firestore generates its own ID
+        showDialog("DEVOLUÇÃO REGISTRADA COM SUCESSO!", "success");
+      }
+      resetForm();
+    } catch (error) {
+      console.error("ERRO AO SALVAR DEVOLUÇÃO:", error);
+      showDialog("ERRO AO SALVAR DEVOLUÇÃO.", "error");
+    }
+  };
+
+  const resetForm = () => {
+    setForm({
+      fornecedor: '',
+      dataCompra: '',
+      dataDevolucao: '',
+      nfCompra: '',
+      nfDevolucao: '',
+      valor: '',
+      documento: null,
+      documentoUrl: '',
+    });
+    setEditingId(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const handleEdit = (returnItem) => {
+    setEditingId(returnItem.id); // Firestore doc ID
+    setForm({
+      fornecedor: returnItem.fornecedor,
+      dataCompra: returnItem.dataCompra,
+      dataDevolucao: returnItem.dataDevolucao,
+      nfCompra: returnItem.nfCompra.toString(),
+      nfDevolucao: returnItem.nfDevolucao.toString(),
+      valor: `R$ ${returnItem.valor.toFixed(2).replace('.', ',').replace(/\B(?=(\d{3})+(?!\d))/g, '.')}`,
+      documento: null,
+      documentoUrl: returnItem.documentoUrl,
+      // No need to set sequentialId in form for editing, as it's not editable.
+    });
+  };
+
+  const handleDelete = async (returnId) => {
+    const userId = user.uid;
+    const returnsCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/returns`);
+    try {
+      await deleteDoc(doc(returnsCollectionRef, returnId));
+      showDialog("DEVOLUÇÃO EXCLUÍDA COM SUCESSO!", "success");
+    } catch (error) {
+      console.error("ERRO AO EXCLUIR DEVOLUÇÃO:", error);
+      showDialog("ERRO AO EXCLUIR DEVOLUÇÃO.", "error");
+    }
+  };
+
+  const handleFilterChange = (e) => {
+    const { name, value } = e.target;
+    setFilter({ ...filter, [name]: value });
+  };
+
+  const filteredReturns = returns.filter(item => {
+    const matchesFornecedor = filter.fornecedor ? item.fornecedor.toLowerCase().includes(filter.fornecedor.toLowerCase()) : true;
+
+    const itemDate = new Date(item.dataDevolucao);
+    const filterStartDate = filter.dataInicio ? new Date(filter.dataInicio) : null;
+    const filterEndDate = filter.dataFim ? new Date(filter.dataFim) : null;
+
+    const matchesDate = (!filterStartDate || itemDate >= filterStartDate) && (!filterEndDate || itemDate <= filterEndDate);
+
+    const itemValor = item.valor;
+    const filterValorMin = filter.valorMin ? parseFloat(filter.valorMin) : null;
+    const filterValorMax = filter.valorMax ? parseFloat(filter.valorMax) : null;
+
+    const matchesValor = (!filterValorMin || itemValor >= filterValorMin) && (!filterValorMax || itemValor <= filterValorMax);
+
+    const matchesNfCompra = filter.nfCompra ? item.nfCompra.toString().includes(filter.nfCompra.toString()) : true;
+    const matchesNfDevolucao = filter.nfDevolucao ? item.nfDevolucao.toString().includes(filter.nfDevolucao.toString()) : true;
+    const matchesSequentialId = filter.sequentialId ? item.sequentialId.toString().includes(filter.sequentialId.toString()) : true;
+
+
+    return matchesFornecedor && matchesDate && matchesValor && matchesNfCompra && matchesNfDevolucao && matchesSequentialId;
+  });
+
+  const exportToExcel = () => {
+    // Access XLSX globally as it's assumed to be loaded via CDN
+    if (typeof XLSX === 'undefined' || typeof XLSX.utils === 'undefined' || typeof XLSX.write === 'undefined') {
+      showDialog("ERRO: AS BIBLIOTECAS DE EXPORTAÇÃO PARA EXCEL NÃO ESTÃO CARREGADAS. POR FAVOR, VERIFIQUE A CONEXÃO OU OS SCRIPTS DO CDN.", "error");
+      return;
+    }
+
+    const data = filteredReturns.map(item => ({
+      'CÓDIGO DE REGISTRO': item.sequentialId, // Use sequentialId for export
+      'FORNECEDOR': item.fornecedor,
+      'DATA DA COMPRA': item.dataCompra,
+      'DATA DA DEVOLUÇÃO': item.dataDevolucao,
+      'NF COMPRA': item.nfCompra,
+      'NF DEVOLUÇÃO': item.nfDevolucao,
+      'VALOR': item.valor,
+      'DOCUMENTO URL': item.documentoUrl,
+      'DATA DE REGISTRO': item.createdAt.toLocaleString()
+    }));
+    const ws = XLSX.utils.json_to_sheet(data);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "DEVOLUÇÕES");
+    XLSX.write(wb, { bookType: "xlsx", type: "array" });
+    const wbout = XLSX.write(wb, { bookType: "xlsx", type: "base64" });
+    const link = document.createElement('a');
+    link.href = 'data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,' + wbout;
+    link.download = 'devolucoes.xlsx';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    showDialog("DADOS EXPORTADOS PARA EXCEL!", "success");
+  };
+
+  const exportToPDF = () => {
+    // Access jsPDF globally as it's assumed to be loaded via CDN
+    if (typeof jsPDF === 'undefined' || typeof jsPDF.jsPDF === 'undefined') {
+      showDialog("ERRO: AS BIBLIOTECAS DE EXPORTAÇÃO PARA PDF NÃO ESTÃO CARREGADAS. POR FAVOR, VERIFIQUE A CONEXÃO OU OS SCRIPTS DO CDN.", "error");
+      return;
+    }
+
+    const doc = new jsPDF.jsPDF(); // Use jsPDF.jsPDF for instantiation from UMD bundle
+    doc.text("RELATÓRIO DE DEVOLUÇÕES", 14, 16);
+
+    const tableColumn = ["CÓDIGO", "FORNECEDOR", "DATA COMPRA", "DATA DEVOLUÇÃO", "NF COMPRA", "NF DEVOLUÇÃO", "VALOR"];
+    const tableRows = [];
+
+    filteredReturns.forEach(item => {
+      const returnData = [
+        item.sequentialId, // Use sequentialId for PDF
+        item.fornecedor,
+        item.dataCompra,
+        item.dataDevolucao,
+        item.nfCompra,
+        item.nfDevolucao,
+        `R$ ${item.valor ? item.valor.toFixed(2).replace('.', ',') : '0,00'}`,
+      ];
+      tableRows.push(returnData);
+    });
+
+    // jspdf-autotable extends jsPDF instance, so it should be available on 'doc'
+    doc.autoTable({
+      head: [tableColumn],
+      body: tableRows,
+      startY: 20,
+      styles: { fontSize: 8 },
+      headStyles: { fillColor: [200, 200, 200], textColor: [0, 0, 0] }
+    });
+    doc.save('devolucoes.pdf');
+    showDialog("DADOS EXPORTADOS PARA PDF!", "success");
+  };
+
+
+  const getChartDataByMonth = () => {
+    const monthlyData = {};
+    returns.forEach(item => {
+      const date = new Date(item.dataDevolucao);
+      const monthYear = `${date.getFullYear()}-${(date.getMonth() + 1).toString().padStart(2, '0')}`;
+      if (!monthlyData[monthYear]) {
+        monthlyData[monthYear] = { count: 0, totalValor: 0, month: monthYear };
+      }
+      monthlyData[monthYear].count++;
+      monthlyData[monthYear].totalValor += item.valor;
+    });
+    return Object.values(monthlyData).sort((a, b) => a.month.localeCompare(b.month));
+  };
+
+  const getChartDataByFornecedor = () => {
+    const fornecedorData = {};
+    returns.forEach(item => {
+      if (!fornecedorData[item.fornecedor]) {
+        fornecedorData[item.fornecedor] = { count: 0, totalValor: 0, fornecedor: item.fornecedor };
+      }
+      fornecedorData[item.fornecedor].count++;
+      fornecedorData[item.fornecedor].totalValor += item.valor;
+    });
+    return Object.values(fornecedorData).sort((a, b) => b.totalValor - a.totalValor);
+  };
+
+  const totalValueReturns = filteredReturns.reduce((acc, item) => acc + item.valor, 0);
+  const totalCountReturns = filteredReturns.length;
+
+  return (
+    <div className="min-h-screen bg-gray-100 p-4 font-sans antialiased uppercase"> {/* Added uppercase class here */}
+      <div className="max-w-7xl mx-auto bg-white shadow-lg rounded-xl p-6 md:p-8">
+        <h1 className="text-4xl font-extrabold text-center text-indigo-800 mb-8 flex items-center justify-center space-x-3">
+          <ArchiveRestore className="w-10 h-10" />
+          <span>GESTÃO DE DEVOLUÇÕES</span>
+        </h1>
+
+        {/* User ID Display */}
+        {/* REMOVED: {authReady && user && (
+          <div className="mb-6 bg-blue-50 border-l-4 border-blue-400 p-4 rounded-md">
+            <p className="text-sm text-blue-700">
+              <span className="font-semibold">ID DO USUÁRIO:</span> {user.uid}
+            </p>
+            <p className="text-xs text-blue-600 mt-1">
+              GUARDE SEU ID PARA ACESSAR SEUS DADOS EM DIFERENTES SESSÕES.
+            </p>
+          </div>
+        )} */}
+
+        {/* Formulário de Registro de Devolução */}
+        <div className="mb-10 p-6 bg-gradient-to-r from-blue-500 to-indigo-600 rounded-xl shadow-md">
+          <h2 className="text-3xl font-bold text-white mb-6 flex items-center space-x-3">
+            <PlusCircle className="w-8 h-8" />
+            <span>{editingId ? 'EDITAR DEVOLUÇÃO' : 'REGISTRAR NOVA DEVOLUÇÃO'}</span>
+          </h2>
+          <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div>
+              <label htmlFor="fornecedor" className="block text-white text-sm font-medium mb-2">FORNECEDOR</label>
+              <div className="relative">
+                <Package className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" size={20} />
+                <input
+                  type="text"
+                  id="fornecedor"
+                  name="fornecedor"
+                  value={form.fornecedor}
+                  onChange={handleFormChange}
+                  className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150 ease-in-out"
+                  placeholder="NOME DO FORNECEDOR"
+                  required
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="dataCompra" className="block text-white text-sm font-medium mb-2">DATA DA COMPRA</label>
+              <div className="relative">
+                <Calendar className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" size={20} />
+                <input
+                  type="date"
+                  id="dataCompra"
+                  name="dataCompra"
+                  value={form.dataCompra}
+                  onChange={handleFormChange}
+                  className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150 ease-in-out"
+                  required
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="dataDevolucao" className="block text-white text-sm font-medium mb-2">DATA DA DEVOLUÇÃO</label>
+              <div className="relative">
+                <Calendar className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" size={20} />
+                <input
+                  type="date"
+                  id="dataDevolucao"
+                  name="dataDevolucao"
+                  value={form.dataDevolucao}
+                  onChange={handleFormChange}
+                  className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150 ease-in-out"
+                  required
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="nfCompra" className="block text-white text-sm font-medium mb-2">NF COMPRA</label>
+              <div className="relative">
+                <FileText className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" size={20} />
+                <input
+                  type="number"
+                  id="nfCompra"
+                  name="nfCompra"
+                  value={form.nfCompra}
+                  onChange={handleFormChange}
+                  className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150 ease-in-out"
+                  placeholder="NÚMERO DA NOTA FISCAL DE COMPRA"
+                  required
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="nfDevolucao" className="block text-white text-sm font-medium mb-2">NF DEVOLUÇÃO</label>
+              <div className="relative">
+                <FileText className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" size={20} />
+                <input
+                  type="number"
+                  id="nfDevolucao"
+                  name="nfDevolucao"
+                  value={form.nfDevolucao}
+                  onChange={handleFormChange}
+                  className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150 ease-in-out"
+                  placeholder="NÚMERO DA NOTA FISCAL DE DEVOLUÇÃO"
+                  required
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="valor" className="block text-white text-sm font-medium mb-2">VALOR (R$)</label>
+              <div className="relative">
+                <DollarSign className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" size={20} />
+                <input
+                  type="text"
+                  id="valor"
+                  name="valor"
+                  value={form.valor}
+                  onChange={handleFormChange}
+                  className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150 ease-in-out"
+                  placeholder="0,00"
+                  required
+                />
+              </div>
+            </div>
+
+            <div className="md:col-span-2">
+              <label htmlFor="documento" className="block text-white text-sm font-medium mb-2">UPLOAD DE DOCUMENTO (PDF, IMAGEM)</label>
+              <div className="flex items-center space-x-2">
+                <input
+                  type="file"
+                  id="documento"
+                  name="documento"
+                  accept=".pdf, .jpg, .jpeg, .png"
+                  onChange={handleFileChange}
+                  ref={fileInputRef}
+                  className="hidden" // Hide the default input
+                />
+                <label
+                  htmlFor="documento"
+                  className="cursor-pointer bg-white text-blue-600 hover:bg-blue-50 hover:text-blue-700 px-4 py-2 rounded-lg shadow-sm flex items-center space-x-2 transition duration-150 ease-in-out"
+                >
+                  <Upload size={20} />
+                  <span>ESCOLHER ARQUIVO</span>
+                </label>
+                {form.documento && (
+                  <span className="text-white text-sm truncate max-w-xs">{form.documento.name}</span>
+                )}
+              </div>
+              <p className="text-gray-200 text-xs mt-1">
+                (APENAS PARA DEMONSTRAÇÃO, O UPLOAD REAL PARA ARMAZENAMENTO DE ARQUIVOS EXTERNOS NÃO ESTÁ TOTALMENTE IMPLEMENTADO AQUI.)
+              </p>
+            </div>
+
+            <div className="md:col-span-2 flex justify-end space-x-4">
+              <button
+                type="button"
+                onClick={resetForm}
+                className="px-6 py-3 bg-gray-300 text-gray-800 font-semibold rounded-lg shadow-md hover:bg-gray-400 transition duration-150 ease-in-out"
+              >
+                CANCELAR
+              </button>
+              <button
+                type="submit"
+                className="px-6 py-3 bg-green-500 text-white font-semibold rounded-lg shadow-md hover:bg-green-600 transition duration-150 ease-in-out flex items-center space-x-2"
+              >
+                {editingId ? (
+                  <>
+                    <Edit size={20} />
+                    <span>ATUALIZAR DEVOLUÇÃO</span>
+                  </>
+                ) : (
+                  <>
+                    <PlusCircle size={20} />
+                    <span>REGISTRAR DEVOLUÇÃO</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
+
+        {/* Filtros e Lista de Devoluções */}
+        <div className="mb-10 p-6 bg-white rounded-xl shadow-md">
+          <h2 className="text-3xl font-bold text-indigo-800 mb-6 flex items-center space-x-3">
+            <Search className="w-8 h-8" />
+            <span>DEVOLUÇÕES REGISTRADAS</span>
+          </h2>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
+            <div>
+              <label htmlFor="filterFornecedor" className="block text-gray-700 text-sm font-medium mb-2">FILTRAR POR FORNECEDOR</label>
+              <input
+                type="text"
+                id="filterFornecedor"
+                name="fornecedor"
+                value={filter.fornecedor}
+                onChange={handleFilterChange}
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+                placeholder="FORNECEDOR"
+              />
+            </div>
+            <div>
+              <label htmlFor="filterDataInicio" className="block text-gray-700 text-sm font-medium mb-2">DATA DEVOLUÇÃO (INÍCIO)</label>
+              <input
+                type="date"
+                id="filterDataInicio"
+                name="dataInicio"
+                value={filter.dataInicio}
+                onChange={handleFilterChange}
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="filterDataFim" className="block text-gray-700 text-sm font-medium mb-2">DATA DEVOLUÇÃO (FIM)</label>
+              <input
+                type="date"
+                id="filterDataFim"
+                name="dataFim"
+                value={filter.dataFim}
+                onChange={handleFilterChange}
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="filterValorMin" className="block text-gray-700 text-sm font-medium mb-2">VALOR MÍNIMO</label>
+              <input
+                type="number"
+                id="filterValorMin"
+                name="valorMin"
+                value={filter.valorMin}
+                onChange={handleFilterChange}
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+                placeholder="0.00"
+              />
+            </div>
+            <div>
+              <label htmlFor="filterValorMax" className="block text-gray-700 text-sm font-medium mb-2">VALOR MÁXIMO</label>
+              <input
+                type="number"
+                id="filterValorMax"
+                name="valorMax"
+                value={filter.valorMax}
+                onChange={handleFilterChange}
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+                placeholder="9999.99"
+              />
+            </div>
+            {/* Filter by NF Compra */}
+            <div>
+              <label htmlFor="filterNfCompra" className="block text-gray-700 text-sm font-medium mb-2">FILTRAR POR NF COMPRA</label>
+              <input
+                type="number"
+                id="filterNfCompra"
+                name="nfCompra"
+                value={filter.nfCompra}
+                onChange={handleFilterChange}
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+                placeholder="NÚMERO DA NF DE COMPRA"
+              />
+            </div>
+            {/* Filter by NF Devolução */}
+            <div>
+              <label htmlFor="filterNfDevolucao" className="block text-gray-700 text-sm font-medium mb-2">FILTRAR POR NF DEVOLUÇÃO</label>
+              <input
+                type="number"
+                id="filterNfDevolucao"
+                name="nfDevolucao"
+                value={filter.nfDevolucao}
+                onChange={handleFilterChange}
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+                placeholder="NÚMERO DA NF DE DEVOLUÇÃO"
+              />
+            </div>
+             {/* NEW: Filter by Sequential ID */}
+            <div>
+              <label htmlFor="filterSequentialId" className="block text-gray-700 text-sm font-medium mb-2">FILTRAR POR CÓDIGO</label>
+              <input
+                type="number"
+                id="filterSequentialId"
+                name="sequentialId"
+                value={filter.sequentialId}
+                onChange={handleFilterChange}
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500"
+                placeholder="CÓDIGO DE REGISTRO"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end space-x-4 mb-6">
+            <button
+              onClick={exportToExcel}
+              className="px-5 py-2 bg-green-600 text-white font-semibold rounded-lg shadow-md hover:bg-green-700 transition duration-150 ease-in-out flex items-center space-x-2"
+            >
+              <Download size={20} />
+              <span>EXPORTAR PARA EXCEL</span>
+            </button>
+            <button
+              onClick={exportToPDF}
+              className="px-5 py-2 bg-red-600 text-white font-semibold rounded-lg shadow-md hover:bg-red-700 transition duration-150 ease-in-out flex items-center space-x-2"
+            >
+              <Download size={20} />
+              <span>EXPORTAR PARA PDF</span>
+            </button>
+          </div>
+
+          <div className="overflow-x-auto rounded-lg shadow">
+            <table className="min-w-full divide-y divide-gray-200">
+              <thead className="bg-gray-50">
+                <tr>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">CÓDIGO</th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">FORNECEDOR</th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">DATA COMPRA</th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">DATA DEVOLUÇÃO</th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">NF COMPRA</th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">NF DEVOLUÇÃO</th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">VALOR</th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">DOCUMENTO</th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">AÇÕES</th>
+                </tr>
+              </thead>
+              <tbody className="bg-white divide-y divide-gray-200">
+                {filteredReturns.length === 0 ? (
+                  <tr>
+                    <td colSpan="9" className="px-6 py-4 text-center text-gray-500">NENHUMA DEVOLUÇÃO ENCONTRADA.</td>
+                  </tr>
+                ) : (
+                  filteredReturns.map((item) => (
+                    <tr key={item.id}>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">{item.sequentialId || 'N/A'}</td> {/* Display sequentialId */}
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">{item.fornecedor}</td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">{item.dataCompra}</td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">{item.dataDevolucao}</td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">{item.nfCompra}</td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">{item.nfDevolucao}</td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 font-semibold">
+                        R$ {item.valor ? item.valor.toFixed(2).replace('.', ',') : '0,00'}
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-blue-600 hover:underline">
+                        {item.documentoUrl ? (
+                          <a href={item.documentoUrl} target="_blank" rel="noopener noreferrer">VER DOCUMENTO</a>
+                        ) : 'N/A'}
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm font-medium">
+                        <button
+                          onClick={() => handleEdit(item)}
+                          className="text-indigo-600 hover:text-indigo-900 mr-3 p-1 rounded-md hover:bg-indigo-100 transition duration-150 ease-in-out"
+                          title="EDITAR"
+                        >
+                          <Edit size={18} />
+                        </button>
+                        <button
+                          onClick={() => handleDelete(item.id)}
+                          className="text-red-600 hover:text-red-900 p-1 rounded-md hover:bg-red-100 transition duration-150 ease-in-out"
+                          title="EXCLUIR"
+                        >
+                          <Trash2 size={18} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="mt-6 flex justify-between items-center bg-gray-50 p-4 rounded-lg shadow-sm">
+            <p className="text-lg font-semibold text-gray-700">TOTAL DE DEVOLUÇÕES: <span className="text-indigo-600">{totalCountReturns}</span></p>
+            <p className="text-lg font-semibold text-gray-700">VALOR TOTAL: <span className="text-indigo-600">R$ {totalValueReturns.toFixed(2).replace('.', ',')}</span></p>
+          </div>
+        </div>
+
+        {/* Relatórios e Gráficos */}
+        <div className="mb-10 p-6 bg-white rounded-xl shadow-md">
+          <h2 className="text-3xl font-bold text-indigo-800 mb-6 flex items-center space-x-3">
+            <LineChart className="w-8 h-8" />
+            <span>ANÁLISE DE DEVOLUÇÕES</span>
+          </h2>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+            <div>
+              <h3 className="text-xl font-semibold text-gray-800 mb-4">DEVOLUÇÕES POR PERÍODO (VALOR TOTAL)</h3>
+              <ResponsiveContainer width="100%" height={300}>
+                <LineChart data={getChartDataByMonth()} margin={{ top: 5, right: 30, left: 20, bottom: 5 }}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="month" />
+                  <YAxis />
+                  <Tooltip formatter={(value) => `R$ ${value.toFixed(2).replace('.', ',')}`} />
+                  <Legend />
+                  <Line type="monotone" dataKey="totalValor" stroke="#8884d8" name="VALOR TOTAL DEVOLVIDO" activeDot={{ r: 8 }} />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div>
+              <h3 className="text-xl font-semibold text-gray-800 mb-4">TOP 5 FORNECEDORES POR VALOR DEVOLVIDO</h3>
+              <ResponsiveContainer width="100%" height={300}>
+                <BarChart data={getChartDataByFornecedor().slice(0, 5)} margin={{ top: 5, right: 30, left: 20, bottom: 5 }}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="fornecedor" angle={-15} textAnchor="end" height={60} interval={0} />
+                  <YAxis />
+                  <Tooltip formatter={(value) => `R$ ${value.toFixed(2).replace('.', ',')}`} />
+                  <Legend />
+                  <Bar dataKey="totalValor" fill="#82ca9d" name="VALOR TOTAL DEVOLVIDO" />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Custom Modal/Dialog */}
+      {showModal && (
+        <div className="fixed inset-0 bg-gray-600 bg-opacity-75 flex items-center justify-center p-4 z-50">
+          <div className={`bg-white rounded-lg shadow-xl p-6 max-w-sm w-full border-t-4 ${modalType === 'error' ? 'border-red-500' : modalType === 'success' ? 'border-green-500' : 'border-blue-500'}`}>
+            <div className="flex justify-between items-center mb-4">
+              <h3 className={`text-lg font-bold ${modalType === 'error' ? 'text-red-700' : modalType === 'success' ? 'text-green-700' : 'text-blue-700'}`}>
+                {modalType === 'error' && 'ERRO'}
+                {modalType === 'success' && 'SUCESSO'}
+                {modalType === 'info' && 'INFORMAÇÃO'}
+              </h3>
+              <button onClick={closeModal} className="text-gray-500 hover:text-gray-700">
+                <XCircle size={24} />
+              </button>
+            </div>
+            <p className="text-gray-700 mb-6">{modalMessage}</p>
+            <div className="flex justify-end">
+              <button
+                onClick={closeModal}
+                className={`px-4 py-2 rounded-md font-semibold ${modalType === 'error' ? 'bg-red-500 hover:bg-red-600 text-white' : modalType === 'success' ? 'bg-green-500 hover:bg-green-600 text-white' : 'bg-blue-500 hover:bg-blue-600 text-white'}`}
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;
